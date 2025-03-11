@@ -12,6 +12,8 @@ pub enum BsbError {
     InvalidPayloadLength,
     #[error("cannot parse FieldValue string")]
     InvalidFieldValue,
+    #[error("cannot parse NamedValue string")]
+    InvalidNamedValue,
     #[error("no flag")]
     NoFlag,
     #[error(transparent)]
