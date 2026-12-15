@@ -278,9 +278,22 @@ mod tests {
 
     #[test]
     fn test_empty_schedule_field_roundtrip() {
-        // Monday schedule IDs: heating_circuit_1_schedule, heating_circuit_2_schedule, warmwater_schedule
+        // Monday schedule IDs: heating_circuit_1_schedule_monday, heating_circuit_2_schedule_monday, warmwater_schedule_monday
         for field_id in [0x053d_0a8c, 0x063d_0a8c, 0x053d_0aa0] {
-            let empty_wire = vec![0x18 ^ 0x80, 0, 24, 0];
+            let empty_wire = vec![
+                0x18 ^ 0x80,
+                0,
+                24,
+                0,
+                0x18 ^ 0x80,
+                0,
+                24,
+                0,
+                0x18 ^ 0x80,
+                0,
+                24,
+                0,
+            ];
             let frame = Frame::new(66, 0, 7, field_id, empty_wire.clone());
             let decoded = FieldValue::from_frame(&frame).unwrap();
             assert_eq!(decoded.value(), &Value::Schedule(vec![]));
@@ -302,6 +315,53 @@ mod tests {
                 FieldValue::from_named_value(&named_from_str).unwrap(),
                 decoded
             );
+        }
+    }
+
+    #[test]
+    fn test_wms24_live_capture_fields() {
+        // Verified live payloads from Brötje WMS 24 C (ISR-Plus LMS 15)
+        let cases: &[(u32, &[u8], &str, bool)] = &[
+            (0x0d3d_093b, &[0, 1, 200, 249, 240], "8319", false), // 8330 burner_operating_hours
+            (0x053d_08a5, &[0, 0, 0, 159, 140], "40844", false),  // 8331 burner_starts
+            (0x053d_2feb, &[0, 1, 183, 242, 144], "8009", false), // 8338 burner_heating_hours
+            (0x053d_2fec, &[0, 0, 34, 183, 128], "632", false),   // 8339 burner_warmwater_hours
+            (0x053d_0826, &[0, 72], "72", false),                 // 8308 boiler_pump_speed
+            (0x053d_0834, &[1, 0], "0", true),                    // 8326 burner_modulation (disabled)
+            (0x093d_120f, &[0, 0, 247], "24.7", false),           // 2441 burner_power_heating_maximum
+            (0x253d_0720, &[0, 4, 128], "18", false),             // 5020 warmwater_charging_boost
+            (0x313d_071d, &[0, 1, 64], "5", false),               // 5024 warmwater_switching_diff
+            (0x223d_0518, &[0, 8, 206], "35.21875", false),       // 8773 heating_circuit_2_flow_temperature
+            (
+                0x053d_0a8d,
+                &[5, 30, 20, 30, 0x18 ^ 0x80, 0, 24, 0, 0x18 ^ 0x80, 0, 24, 0],
+                "5:30-20:30",
+                false,
+            ), // 501 heating_circuit_1_schedule_tuesday
+            (
+                0x063d_0a8d,
+                &[5, 30, 20, 30, 0x18 ^ 0x80, 0, 24, 0, 0x18 ^ 0x80, 0, 24, 0],
+                "5:30-20:30",
+                false,
+            ), // 521 heating_circuit_2_schedule_tuesday
+            (
+                0x053d_0aa1,
+                &[6, 50, 7, 10, 18, 30, 18, 50, 0x18 ^ 0x80, 0, 24, 0],
+                "6:50-7:10,18:30-18:50",
+                false,
+            ), // 561 warmwater_schedule_tuesday
+        ];
+
+        for &(field_id, payload, expected_str, expected_disabled) in cases {
+            let frame = Frame::new(66, 0, 7, field_id, payload.to_vec());
+            let decoded = FieldValue::from_frame(&frame).unwrap();
+            assert_eq!(decoded.value_str(), expected_str, "field_id={field_id:#x}");
+            assert_eq!(
+                decoded.value().is_disabled(),
+                expected_disabled,
+                "field_id={field_id:#x}"
+            );
+            assert_eq!(decoded.encode(), payload, "field_id={field_id:#x}");
         }
     }
 

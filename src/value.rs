@@ -16,10 +16,21 @@ pub enum Value {
         setting: u8,
         max: u8,
     },
-    /// A integer for e.g. error codes
+    /// Single unsigned byte quantity (e.g. percentage, minutes, days)
+    Byte {
+        flag: u8,
+        value: u8,
+    },
+    /// A 16-bit integer for e.g. error codes, RPM, minutes
     Number {
         flag: u8,
         value: u16,
+    },
+    /// A 32-bit unsigned integer with a division factor (e.g. counters, runtime hours/minutes)
+    U32 {
+        flag: u8,
+        value: u32,
+        factor: u16,
     },
     /// Float numbers like pressure, slope, temperature
     Float {
@@ -39,7 +50,9 @@ impl Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Value::Setting { setting: v, .. } => write!(f, "{v}"),
+            Value::Byte { value: v, .. } => write!(f, "{v}"),
             Value::Number { value: v, .. } => write!(f, "{v}"),
+            Value::U32 { value: v, .. } => write!(f, "{v}"),
             Value::Float { value: v, .. } => write!(f, "{v}"),
             Value::DateTime { datetime: v, .. } => write!(f, "{}", v.format("%Y-%m-%dT%H:%M:%S")),
             Value::Schedule(v) => write!(
@@ -62,10 +75,20 @@ impl Value {
                 // this is the value for the payload
                 vec![*flag, *setting]
             }
+            Value::Byte { flag, value } => vec![*flag, *value],
             Value::Number { flag, value } => {
                 let mut r = (value).to_be_bytes().to_vec();
                 r.insert(0, *flag);
                 r
+            }
+            Value::U32 {
+                flag,
+                value,
+                factor,
+            } => {
+                let scaled = value.saturating_mul(u32::from((*factor).max(1)));
+                let bytes = scaled.to_be_bytes();
+                vec![*flag, bytes[0], bytes[1], bytes[2], bytes[3]]
             }
             Value::Float {
                 flag,
@@ -92,12 +115,14 @@ impl Value {
                 ]
             }
             Value::Schedule(items) => {
-                let mut result = vec![];
-                for (sh, sm, eh, em) in items {
+                let mut result = Vec::with_capacity(12);
+                for (sh, sm, eh, em) in items.iter().take(3) {
                     result.extend_from_slice(&[*sh, *sm, *eh, *em]);
                 }
-                // terminate the schedule
-                result.extend_from_slice(&[24 ^ 0x80, 0, 24, 0]);
+                // BSB schedules are fixed 12-byte payloads (3 × 4-byte slots); pad unused slots
+                while result.len() < 12 {
+                    result.extend_from_slice(&[0x18 ^ 0x80, 0, 24, 0]);
+                }
                 result
             }
         }
@@ -120,6 +145,12 @@ impl Value {
                     max,
                 }
             }
+            Datatype::Byte => {
+                let [flag, value, ..] = *payload else {
+                    return Err(BsbError::InvalidPayloadLength);
+                };
+                Value::Byte { flag, value }
+            }
             Datatype::Number => {
                 let [flag, b0, b1, ..] = *payload else {
                     return Err(BsbError::InvalidPayloadLength);
@@ -129,6 +160,19 @@ impl Value {
                 Value::Number {
                     flag,
                     value: u16::from_be_bytes([b0, b1]),
+                }
+            }
+            Datatype::U32(factor) => {
+                let [flag, b0, b1, b2, b3, ..] = *payload else {
+                    return Err(BsbError::InvalidPayloadLength);
+                };
+
+                let raw = u32::from_be_bytes([b0, b1, b2, b3]);
+                let divisor = u32::from(factor.max(1));
+                Value::U32 {
+                    flag,
+                    value: raw / divisor,
+                    factor,
                 }
             }
             Datatype::Float(factor) => {
@@ -214,10 +258,24 @@ impl Value {
                     max,
                 })
             }
+            Datatype::Byte => {
+                let (flag, s) = extract_flag(s);
+                let value = s.parse::<u8>()?;
+                Ok(Value::Byte { flag, value })
+            }
             Datatype::Number => {
                 let (flag, s) = extract_flag(s);
                 let value = s.parse::<u16>()?;
                 Ok(Value::Number { flag, value })
+            }
+            Datatype::U32(factor) => {
+                let (flag, s) = extract_flag(s);
+                let value = s.parse::<u32>()?;
+                Ok(Value::U32 {
+                    flag,
+                    value,
+                    factor,
+                })
             }
             Datatype::Float(factor) => {
                 let (flag, s) = extract_flag(s);
@@ -253,6 +311,9 @@ impl Value {
                         return Err(BsbError::InvalidSchedule);
                     }
                     ranges.push((sh, sm, eh, em));
+                    if ranges.len() > 3 {
+                        return Err(BsbError::InvalidSchedule);
+                    }
                 }
                 Ok(Value::Schedule(ranges))
             }
@@ -263,18 +324,28 @@ impl Value {
     pub fn flag(&self) -> Option<u8> {
         match self {
             Value::Setting { flag, .. }
+            | Value::Byte { flag, .. }
             | Value::Number { flag, .. }
+            | Value::U32 { flag, .. }
             | Value::Float { flag, .. }
             | Value::DateTime { flag, .. } => Some(*flag),
             Value::Schedule(_) => None,
         }
     }
 
+    /// Returns `true` when the BSB flag byte indicates a disabled/unset value (`flag == 1` on `RET` frames)
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.flag() == Some(1)
+    }
+
     /// Set the `flag` of the `Value` for all applicable types
     pub fn set_flag(&mut self, new_flag: u8) {
         match self {
             Value::Setting { flag, .. }
+            | Value::Byte { flag, .. }
             | Value::Number { flag, .. }
+            | Value::U32 { flag, .. }
             | Value::Float { flag, .. }
             | Value::DateTime { flag, .. } => *flag = new_flag,
             Value::Schedule(..) => {}
@@ -285,7 +356,9 @@ impl Value {
     pub fn datatype(&self) -> Datatype {
         match self {
             Value::Setting { max, .. } => Datatype::Setting(*max),
+            Value::Byte { .. } => Datatype::Byte,
             Value::Number { .. } => Datatype::Number,
+            Value::U32 { factor, .. } => Datatype::U32(*factor),
             Value::Float { factor, .. } => Datatype::Float(*factor),
             Value::DateTime { .. } => Datatype::DateTime,
             Value::Schedule(_) => Datatype::Schedule,
@@ -300,7 +373,13 @@ impl Value {
                 setting: 0,
                 max,
             },
+            Datatype::Byte => Value::Byte { flag: 0, value: 0 },
             Datatype::Number => Value::Number { flag: 0, value: 0 },
+            Datatype::U32(factor) => Value::U32 {
+                flag: 0,
+                value: 0,
+                factor,
+            },
             Datatype::Float(factor) => Value::Float {
                 flag: 0,
                 value: 0.0,
@@ -339,11 +418,40 @@ mod tests {
                 "1",
             ),
             (
+                Datatype::Byte,
+                vec![0, 72],
+                Some(0),
+                Value::Byte { flag: 0, value: 72 },
+                "72",
+            ),
+            (
                 Datatype::Number,
                 vec![0, 0, 15],
                 Some(0),
                 Value::Number { flag: 0, value: 15 },
                 "15",
+            ),
+            (
+                Datatype::U32(1),
+                vec![0, 0, 0, 159, 140],
+                Some(0),
+                Value::U32 {
+                    flag: 0,
+                    value: 40_844,
+                    factor: 1,
+                },
+                "40844",
+            ),
+            (
+                Datatype::U32(3600),
+                vec![0, 1, 200, 249, 240],
+                Some(0),
+                Value::U32 {
+                    flag: 0,
+                    value: 8_319,
+                    factor: 3600,
+                },
+                "8319",
             ),
             (
                 Datatype::Float(10),
@@ -441,10 +549,37 @@ mod tests {
             ),
             (
                 Datatype::Schedule,
-                vec![0x18 ^ 0x80, 0, 24, 0],
+                vec![
+                    0x18 ^ 0x80,
+                    0,
+                    24,
+                    0,
+                    0x18 ^ 0x80,
+                    0,
+                    24,
+                    0,
+                    0x18 ^ 0x80,
+                    0,
+                    24,
+                    0,
+                ],
                 None,
                 Value::Schedule(vec![]),
                 "",
+            ),
+            (
+                Datatype::Schedule,
+                vec![5, 30, 20, 30, 0x18 ^ 0x80, 0, 24, 0, 0x18 ^ 0x80, 0, 24, 0],
+                None,
+                Value::Schedule(vec![(5, 30, 20, 30)]),
+                "5:30-20:30",
+            ),
+            (
+                Datatype::Schedule,
+                vec![6, 0, 8, 0, 12, 0, 14, 0, 18, 0, 22, 0],
+                None,
+                Value::Schedule(vec![(6, 0, 8, 0), (12, 0, 14, 0), (18, 0, 22, 0)]),
+                "6:0-8:0,12:0-14:0,18:0-22:0",
             ),
         ]
     }
@@ -588,6 +723,11 @@ mod tests {
                 BsbError::InvalidSchedule,
             ),
             (Datatype::Schedule, " ", BsbError::InvalidSchedule),
+            (
+                Datatype::Schedule,
+                "1:0-2:0,3:0-4:0,5:0-6:0,7:0-8:0",
+                BsbError::InvalidSchedule,
+            ),
         ];
         for (datatype, string, error) in from_string_error_testcases.into_iter() {
             let testcase = Value::from_str(string, datatype).expect_err("not an error");
@@ -606,8 +746,20 @@ mod tests {
             }
         );
         assert_eq!(
+            Value::default_for_datatype(Datatype::Byte),
+            Value::Byte { flag: 0, value: 0 }
+        );
+        assert_eq!(
             Value::default_for_datatype(Datatype::Number),
             Value::Number { flag: 0, value: 0 }
+        );
+        assert_eq!(
+            Value::default_for_datatype(Datatype::U32(3600)),
+            Value::U32 {
+                flag: 0,
+                value: 0,
+                factor: 3600
+            }
         );
         assert_eq!(
             Value::default_for_datatype(Datatype::Float(10)),
@@ -635,7 +787,13 @@ mod tests {
         // a set of error testcases to test the decoder (<datatype>, <encoded>, <error>)
         let error_testcases = vec![
             (Datatype::Setting(2), vec![0, 3], BsbError::InvalidSetting),
+            (Datatype::Byte, vec![0], BsbError::InvalidPayloadLength),
             (Datatype::Number, vec![0, 0], BsbError::InvalidPayloadLength),
+            (
+                Datatype::U32(1),
+                vec![0, 0, 0, 0],
+                BsbError::InvalidPayloadLength,
+            ),
             (
                 Datatype::Float(10),
                 vec![0, 0],
@@ -691,11 +849,29 @@ mod tests {
 
         let parsed = Value::from_str("", Datatype::Schedule).unwrap();
         assert_eq!(parsed, Value::Schedule(vec![]));
-        assert_eq!(parsed.encode(), vec![0x18 ^ 0x80, 0, 24, 0]);
+        assert_eq!(parsed.encode(), wire);
         assert_eq!(
             Value::decode(&parsed.encode(), Datatype::Schedule).unwrap(),
             Value::Schedule(vec![])
         );
+        // Short 4-byte terminator payloads still decode cleanly
+        assert_eq!(
+            Value::decode(&[0x18 ^ 0x80, 0, 24, 0], Datatype::Schedule).unwrap(),
+            Value::Schedule(vec![])
+        );
+    }
+
+    #[test]
+    fn test_value_is_disabled() {
+        let active = Value::decode(&[0, 72], Datatype::Byte).unwrap();
+        assert!(!active.is_disabled());
+
+        let disabled = Value::decode(&[1, 0], Datatype::Byte).unwrap();
+        assert!(disabled.is_disabled());
+        assert_eq!(disabled.to_string(), "0");
+
+        let sched = Value::Schedule(vec![]);
+        assert!(!sched.is_disabled());
     }
 
     #[test]

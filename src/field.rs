@@ -73,7 +73,7 @@ mod tests {
     const TESTFIELD: Field = Field {
         id: 0x313d052f,
         name: "warmwater_temperature",
-        prognr: 8701,
+        prognr: 8830,
         datatype: Datatype::Float(64),
         path: "temperature/warmwater",
     };
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn test_field_prognr() {
         let testcase = TESTFIELD.prognr();
-        let want = 8701;
+        let want = 8830;
         assert_eq!(testcase, want);
     }
 
