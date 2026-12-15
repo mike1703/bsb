@@ -62,8 +62,11 @@ impl FieldValue {
     /// Create a `FieldValue` from a string representation based on the datatype.
     /// This is the reverse of Display for `FieldValue` which prints "`<fieldname>: <value_str>`"
     pub fn from_str(s: &str, field_id: u32) -> Result<FieldValue, BsbError> {
-        let (name_str, value_str) = s.split_once(":").ok_or(BsbError::InvalidFieldValue)?;
+        let (name_str, value_str) = s.split_once(':').ok_or(BsbError::InvalidFieldValue)?;
         let field = Field::by_name(name_str.trim()).ok_or(BsbError::UnsupportedField)?;
+        if field.id() != field_id {
+            return Err(BsbError::InvalidFieldValue);
+        }
         let value = Value::from_str(value_str.trim(), field.datatype())?;
         Ok(FieldValue { field_id, value })
     }
@@ -102,7 +105,7 @@ impl FieldValue {
     /// Create a `FieldValue` from the `NameValue`
     pub fn from_named_value(named_value: &NamedValue) -> Result<FieldValue, BsbError> {
         let field = Field::by_name(named_value.name()).ok_or(BsbError::UnsupportedField)?;
-        let value = Value::from_str(&named_value.value(), field.datatype())?;
+        let value = Value::from_str(named_value.value(), field.datatype())?;
         Ok(FieldValue {
             field_id: field.id(),
             value,
@@ -154,9 +157,12 @@ mod tests {
         assert_eq!(testcase, BsbError::UnsupportedField);
         let testcase =
             FieldValue::from_str("water_pressure: invalid", 87890416).expect_err("not an error");
-        matches!(testcase, BsbError::ParseFloatError(_));
+        assert!(matches!(testcase, BsbError::ParseFloatError(_)));
         let testcase =
             FieldValue::from_str("water_pressure 1.5", 87890416).expect_err("not an error");
+        assert_eq!(testcase, BsbError::InvalidFieldValue);
+        let testcase =
+            FieldValue::from_str("water_pressure: 1.5", 0xdead_beef).expect_err("not an error");
         assert_eq!(testcase, BsbError::InvalidFieldValue);
     }
 
@@ -268,5 +274,61 @@ mod tests {
         let frame = Frame::new(66, 0, 7, 222103850, vec![0, 3]);
         let testcase = FieldValue::from_frame(&frame).expect_err("not an error");
         assert_eq!(testcase, BsbError::InvalidSetting);
+    }
+
+    #[test]
+    fn test_empty_schedule_field_roundtrip() {
+        // Monday schedule IDs: heating_circuit_1_schedule, heating_circuit_2_schedule, warmwater_schedule
+        for field_id in [0x053d_0a8c, 0x063d_0a8c, 0x053d_0aa0] {
+            let empty_wire = vec![0x18 ^ 0x80, 0, 24, 0];
+            let frame = Frame::new(66, 0, 7, field_id, empty_wire.clone());
+            let decoded = FieldValue::from_frame(&frame).unwrap();
+            assert_eq!(decoded.value(), &Value::Schedule(vec![]));
+            assert_eq!(decoded.value_str(), "");
+
+            let named = decoded.to_named_value();
+            assert_eq!(named.value(), "");
+
+            let from_named = FieldValue::from_named_value(&named).unwrap();
+            assert_eq!(from_named, decoded);
+            assert_eq!(from_named.encode(), empty_wire);
+
+            let from_str = FieldValue::from_str(&decoded.to_string(), field_id).unwrap();
+            assert_eq!(from_str, decoded);
+
+            let named_from_str = NamedValue::from_str(&named.to_string()).unwrap();
+            assert_eq!(named_from_str, named);
+            assert_eq!(
+                FieldValue::from_named_value(&named_from_str).unwrap(),
+                decoded
+            );
+        }
+    }
+
+    #[test]
+    fn test_negative_float_field_roundtrip() {
+        // heating_circuit_1_curve_shift (Float(64)) with flag=1 and negative offset
+        let field_id = 0x2d3d_0610;
+        let mut fv = FieldValue::from_value_str("-2.5", field_id).unwrap();
+        fv.value_mut().set_flag(1);
+        let encoded = fv.encode();
+        assert_eq!(encoded, vec![1, 0xff, 0x60]);
+
+        let frame = Frame::new(66, 0, 7, field_id, encoded);
+        let decoded = FieldValue::from_frame(&frame).unwrap();
+        assert_eq!(decoded, fv);
+        assert_eq!(decoded.value_str(), "-2.5");
+
+        let named = decoded.to_named_value();
+        assert_eq!(named.value(), "-2.5");
+        let from_named = FieldValue::from_named_value(&named).unwrap();
+        assert_eq!(
+            from_named.value(),
+            &Value::Float {
+                flag: 0,
+                value: -2.5,
+                factor: 64,
+            }
+        );
     }
 }

@@ -72,7 +72,8 @@ impl Value {
                 value,
                 factor,
             } => {
-                let scaled_number = (value * f32::from(*factor)) as u16;
+                #[allow(clippy::cast_possible_truncation)]
+                let scaled_number = (value * f32::from(*factor)).round() as i16;
                 let bytes = scaled_number.to_be_bytes();
                 vec![*flag, bytes[0], bytes[1]]
             }
@@ -80,13 +81,13 @@ impl Value {
                 let value = datetime;
                 vec![
                     *flag,
-                    (value.year() - 1900).try_into().unwrap_or_default(),
-                    value.month().try_into().unwrap(),
-                    value.day().try_into().unwrap(),
-                    value.weekday().number_from_monday().try_into().unwrap(),
-                    value.hour().try_into().unwrap(),
-                    value.minute().try_into().unwrap(),
-                    value.second().try_into().unwrap(),
+                    u8::try_from(value.year() - 1900).unwrap_or_default(),
+                    u8::try_from(value.month()).unwrap_or_default(),
+                    u8::try_from(value.day()).unwrap_or_default(),
+                    u8::try_from(value.weekday().number_from_monday()).unwrap_or_default(),
+                    u8::try_from(value.hour()).unwrap_or_default(),
+                    u8::try_from(value.minute()).unwrap_or_default(),
+                    u8::try_from(value.second()).unwrap_or_default(),
                     0, // some timezone flag? seen 1 already
                 ]
             }
@@ -120,45 +121,43 @@ impl Value {
                 }
             }
             Datatype::Number => {
-                if payload.len() < 3 {
+                let [flag, b0, b1, ..] = *payload else {
                     return Err(BsbError::InvalidPayloadLength);
                 };
 
                 // unclear if this is unsigned
                 Value::Number {
-                    flag: *payload.get(0).ok_or(BsbError::NoFlag)?,
-                    value: u16::from_be_bytes(payload[1..3].try_into().unwrap()),
+                    flag,
+                    value: u16::from_be_bytes([b0, b1]),
                 }
             }
             Datatype::Float(factor) => {
-                if payload.len() < 3 {
+                let [flag, b0, b1, ..] = *payload else {
                     return Err(BsbError::InvalidPayloadLength);
-                }
+                };
 
                 // signed 16bit integer with a division factor
                 Value::Float {
-                    flag: *payload.get(0).ok_or(BsbError::NoFlag)?,
-                    value: i16::from_be_bytes(payload[1..3].try_into().ok().unwrap()) as f32
-                        / factor as f32,
+                    flag,
+                    value: f32::from(i16::from_be_bytes([b0, b1])) / f32::from(factor),
                     factor,
                 }
             }
             Datatype::DateTime => {
-                if payload.len() < 9 {
+                let [flag, year, month, day, _dow, hour, minute, second, _unknown_flag, ..] =
+                    *payload
+                else {
                     return Err(BsbError::InvalidPayloadLength);
-                }
+                };
                 // convert the payload bytes to the right datatypes
-                let year = 1900 + payload[1] as i32;
-                let month = payload[2] as u32;
-                let day = payload[3] as u32;
-                // day of week is currently not used - could be used as additional check
-                let _dow = payload[4] as u32;
-                let hour = payload[5] as u32;
-                let minute = payload[6] as u32;
-                let second = payload[7] as u32;
-                let _unknown_flag = payload[8] as u32;
+                let year = 1900 + i32::from(year);
+                let month = u32::from(month);
+                let day = u32::from(day);
+                let hour = u32::from(hour);
+                let minute = u32::from(minute);
+                let second = u32::from(second);
                 Value::DateTime {
-                    flag: *payload.get(0).ok_or(BsbError::NoFlag)?,
+                    flag,
                     datetime: NaiveDateTime::new(
                         NaiveDate::from_ymd_opt(year, month, day)
                             .ok_or(BsbError::InvalidDateTime)?,
@@ -193,36 +192,52 @@ impl Value {
 
     // reverse of Display for Value
     pub fn from_str(s: &str, datatype: Datatype) -> Result<Value, BsbError> {
+        /// Helper function to check if the string starts with "set "
+        /// and returns a tuple with the flag and the rest of the string.
+        /// If the string does not start with "set ", the flag is false and the string is unchanged.
+        fn extract_flag(s: &str) -> (u8, &str) {
+            if let Some(rest) = s.strip_prefix("set ") {
+                return (1, rest);
+            }
+            (0, s)
+        }
         match datatype {
             Datatype::Setting(max) => {
+                let (flag, s) = extract_flag(s);
                 let setting = s.parse::<u8>()?;
                 if setting > max {
                     return Err(BsbError::InvalidSetting);
                 }
                 Ok(Value::Setting {
-                    flag: 0,
+                    flag,
                     setting,
                     max,
                 })
             }
             Datatype::Number => {
+                let (flag, s) = extract_flag(s);
                 let value = s.parse::<u16>()?;
-                Ok(Value::Number { flag: 0, value })
+                Ok(Value::Number { flag, value })
             }
             Datatype::Float(factor) => {
+                let (flag, s) = extract_flag(s);
                 let value = s.parse::<f32>()?;
                 Ok(Value::Float {
-                    flag: 0,
+                    flag,
                     value,
                     factor,
                 })
             }
             Datatype::DateTime => {
+                let (flag, s) = extract_flag(s);
                 let datetime = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")?;
-                Ok(Value::DateTime { flag: 0, datetime })
+                Ok(Value::DateTime { flag, datetime })
             }
             Datatype::Schedule => {
                 let mut ranges = Vec::new();
+                if s.is_empty() {
+                    return Ok(Value::Schedule(ranges));
+                }
                 // "<range>,<range>,<range>"
                 for range in s.split(',') {
                     // "{sh}:{sm}-{eh}:{em}"
@@ -293,7 +308,7 @@ impl Value {
             },
             Datatype::DateTime => Value::DateTime {
                 flag: 0,
-                datetime: DateTime::from_timestamp(0, 0).unwrap().naive_utc(),
+                datetime: DateTime::UNIX_EPOCH.naive_utc(),
             },
             Datatype::Schedule => Value::Schedule(vec![(0, 0, 0, 0)]),
         }
@@ -364,6 +379,50 @@ mod tests {
                 "23",
             ),
             (
+                Datatype::Float(10),
+                vec![0, 0xff, 0xf1],
+                Some(0),
+                Value::Float {
+                    flag: 0,
+                    value: -1.5,
+                    factor: 10,
+                },
+                "-1.5",
+            ),
+            (
+                Datatype::Float(50),
+                vec![0, 0xff, 0xdd],
+                Some(0),
+                Value::Float {
+                    flag: 0,
+                    value: -0.7,
+                    factor: 50,
+                },
+                "-0.7",
+            ),
+            (
+                Datatype::Float(64),
+                vec![0, 0xff, 0xa0],
+                Some(0),
+                Value::Float {
+                    flag: 0,
+                    value: -1.5,
+                    factor: 64,
+                },
+                "-1.5",
+            ),
+            (
+                Datatype::Float(64),
+                vec![0, 0xfa, 0x40],
+                Some(0),
+                Value::Float {
+                    flag: 0,
+                    value: -23.0,
+                    factor: 64,
+                },
+                "-23",
+            ),
+            (
                 Datatype::DateTime,
                 vec![0, 124, 11, 11, 1, 9, 36, 57, 0],
                 Some(0),
@@ -379,6 +438,13 @@ mod tests {
                 None,
                 Value::Schedule(vec![(6, 50, 7, 10), (18, 30, 18, 50)]),
                 "6:50-7:10,18:30-18:50",
+            ),
+            (
+                Datatype::Schedule,
+                vec![0x18 ^ 0x80, 0, 24, 0],
+                None,
+                Value::Schedule(vec![]),
+                "",
             ),
         ]
     }
@@ -515,6 +581,13 @@ mod tests {
                 "6:50-7:10,18:3018:50",
                 BsbError::InvalidSchedule,
             ),
+            (Datatype::Schedule, ",", BsbError::InvalidSchedule),
+            (
+                Datatype::Schedule,
+                "6:50-7:10,",
+                BsbError::InvalidSchedule,
+            ),
+            (Datatype::Schedule, " ", BsbError::InvalidSchedule),
         ];
         for (datatype, string, error) in from_string_error_testcases.into_iter() {
             let testcase = Value::from_str(string, datatype).expect_err("not an error");
@@ -592,6 +665,70 @@ mod tests {
         for (datatype, bytes, error) in error_testcases.into_iter() {
             let testcase = Value::decode(&bytes, datatype).expect_err("not an error");
             assert_eq!(testcase, error);
+        }
+    }
+
+    #[test]
+    fn test_empty_schedule_multi_slot_wire_roundtrip() {
+        // Real BSB controllers often return 3 disabled 4-byte slots for an empty schedule
+        let wire = vec![
+            0x18 ^ 0x80,
+            0,
+            24,
+            0,
+            0x18 ^ 0x80,
+            0,
+            24,
+            0,
+            0x18 ^ 0x80,
+            0,
+            24,
+            0,
+        ];
+        let decoded = Value::decode(&wire, Datatype::Schedule).unwrap();
+        assert_eq!(decoded, Value::Schedule(vec![]));
+        assert_eq!(decoded.to_string(), "");
+
+        let parsed = Value::from_str("", Datatype::Schedule).unwrap();
+        assert_eq!(parsed, Value::Schedule(vec![]));
+        assert_eq!(parsed.encode(), vec![0x18 ^ 0x80, 0, 24, 0]);
+        assert_eq!(
+            Value::decode(&parsed.encode(), Datatype::Schedule).unwrap(),
+            Value::Schedule(vec![])
+        );
+    }
+
+    #[test]
+    fn test_negative_float_with_flag_and_rounding_roundtrip() {
+        // Negative temperature with flag=1 (e.g. set command)
+        let parsed = Value::from_str("set -1.5", Datatype::Float(64)).unwrap();
+        assert_eq!(
+            parsed,
+            Value::Float {
+                flag: 1,
+                value: -1.5,
+                factor: 64,
+            }
+        );
+        let encoded = parsed.encode();
+        assert_eq!(encoded, vec![1, 0xff, 0xa0]);
+        assert_eq!(Value::decode(&encoded, Datatype::Float(64)).unwrap(), parsed);
+
+        // Rounding precision: 1.14_f32 * 50.0 = 56.999996, must round to 57 (not truncate to 56)
+        for (factor, raw) in [
+            (10_u8, -1_i16),
+            (10, -29),
+            (10, 29),
+            (50, -57),
+            (50, 57),
+            (64, -1),
+            (64, -32768),
+            (64, 32767),
+        ] {
+            let [b0, b1] = raw.to_be_bytes();
+            let bytes = vec![1, b0, b1];
+            let decoded = Value::decode(&bytes, Datatype::Float(factor)).unwrap();
+            assert_eq!(decoded.encode(), bytes, "factor={factor}, raw={raw}");
         }
     }
 }
