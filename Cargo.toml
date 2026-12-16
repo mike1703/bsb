@@ -1,7 +1,7 @@
 [package]
 edition = "2021"
 name = "bsb"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Michael Kerscher <rust@kerscher-michael.de>"]
 description = "parser and codec for BSB protocol"
 readme = "README.md"
